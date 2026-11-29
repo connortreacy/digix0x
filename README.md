@@ -28,29 +28,61 @@ A digital emulation of the Roland TB-303 synthesizer. This project recreates the
 
 Regenerate with the host harness (see [BUILDING.md](BUILDING.md)); play it live with keys in the Mac simulator (`make -C host sim`).
 
-## Hardware Requirements
+## Hardware Considerations
 
-One codebase, several boards — selection is by build environment / `config.h` only:
+Everything in this section is configuration, not code: board, DAC, MIDI transport and sample rate are selected in `config.h` / `platformio.ini`, and the same firmware runs on every target below.
+
+### Supported hardware
 
 | Board | Audio | MIDI | Notes |
 |---|---|---|---|
-| Adafruit Metro / ItsyBitsy M4 (SAMD51) | Onboard 12-bit DAC (A0) and/or I2S | USB (MIDIUSB) + UART (Serial1) | The original target |
+| Adafruit Metro / Feather / ItsyBitsy M4 (SAMD51) | Onboard 12-bit DAC (A0) and/or I2S | USB (MIDIUSB) + UART (Serial1) | The original target; Feather M4 is the current hardware prototype |
 | ESP32 (WROOM DevKit) | I2S | UART | No USB device port |
 | ESP32-S3 DevKit | I2S | UART + native USB | Planned final form |
 | ESP32-C6 DevKit | I2S | UART | Single-core; no USB MIDI (USB is debug/serial) |
 | Mac (simulator) | CoreAudio | Keyboard + CoreMIDI | No hardware needed — see below |
 
--   **Controls:** 5 potentiometers (or CV sources) for Accent / Resonance / Cutoff / Decay / Envelope Modulation, sampled concurrently with audio and MIDI. SAMD pins A1–A5; ESP32 ADC1 pins auto-selected per chip in `config.h`. Plus a saw/square toggle switch.
+-   **Controls:** 5 potentiometers (or CV sources) for Accent / Resonance / Cutoff / Decay / Envelope Modulation, sampled concurrently with audio and MIDI. SAMD pins A1–A5; ESP32 ADC1 pins auto-selected per chip in `config.h`. Plus a saw/square toggle switch (MIDI CC 70 also switches waveform).
 -   **MIDI wiring:** DIN/TRS via the standard optocoupler input circuit into the board UART (31250 baud). USB MIDI where the chip supports it.
 -   **Power:**  3.3V logic throughout (check your board’s requirements).
 
-## Audio Output
+### Audio output / supported DACs
 
-**1. I2S DAC (recommended)** — any config-free I2S DAC at 50 kHz, 32-bit frames: **PCM5102A** breakout (line-level, target part), MAX98357A (speaker amp, bench use), UDA1334A. No MCLK or register setup needed; PLL parts lock to the non-standard 50 kHz. I2S receives the full-resolution float render (the 12-bit path below measures ~27 dB more quantization hiss — A/B files: `host/compare_12bit.wav` vs `host/compare_32bit.wav`, rendered by the host harness).
+**1. I2S DAC (recommended)** — any config-free I2S DAC, 32-bit frames at the configured sample rate (48 kHz on ESP32/simulator, 50 kHz on the Feather build): **PCM5102A** breakout (line-level, target part), MAX98357A (speaker amp, bench use), UDA1334A. No MCLK or register setup needed; PLL parts lock to the sample rate. I2S receives the full-resolution float render (the 12-bit path below measures ~27 dB more quantization hiss — A/B files: `host/compare_12bit.wav` vs `host/compare_32bit.wav`, rendered by the host harness).
 
 **2. Onboard DAC (SAMD51 only)** — 12-bit DAC on A0 with a simple RC low-pass (e.g. 1kΩ series + 10nF to GND). Zero extra parts; this is the legacy path and its output value is bit-identical to the original code.
 
 DACs needing I2C register init (PCM5122, ES9038, WM8731) are not yet supported — see Future Work. Note: ItsyBitsy M4 doesn't support I2S DACs like PCM5102 [source](https://www.mouser.com/pdfdocs/introducing-adafruit-itsybitsy-m4.pdf?srsltid=AfmBOopDvCFJST56uh57h6QK3D61dIotFfml4tWEUYYRJc_unQqp5E1G) — use its onboard DAC.
+
+### Ideal hardware (dedicated-board reference build)
+
+If you are spinning a purpose-built board rather than prototyping on dev boards, this is the configuration the firmware and the noise guidance below are aimed at:
+
+-   **MCU: ESP32-S3** (module or bare chip) — dual-core 240 MHz, native USB for MIDI, enough ADC1 channels for all 5 pots alongside I2S. ESP32-C6 and classic ESP32 remain supported fallbacks (UART MIDI only); SAMD51 stays supported for the original M4 hardware.
+-   **DAC: PCM5102A on-board, in PLL mode (no MCLK)** — line-level, config-free, locks at 48 kHz. Give it its own low-noise 3.3 V LDO (see noise section) instead of the MCU rail; add a proper headphone amp stage if headphones are a primary output, rather than driving them from the line output.
+-   **MIDI: both** — native USB MIDI for the DAW, plus opto-isolated DIN (or TRS) MIDI in on the UART as the ground-noise-proof performance input. Classic ESP32/C6 builds are DIN/UART only.
+-   **Controls:** 5 panel pots on ADC1 (Accent / Resonance / Cutoff / Decay / Envelope Modulation) plus a saw/square toggle switch, with MIDI CC takeover and pot pickup as implemented in firmware — no extra panel electronics needed beyond RC filtering at the ADC pins.
+-   **Power/layout:** USB-C or 5 V input at one board edge, MCU next to it, DAC and output jack at the opposite edge on a solid ground plane, clean filtered DAC rail, radio (Wi-Fi/BT) disabled in firmware if unused. Details and rationale in the noise section below — this layout is what gets idle noise from "audible under OTT" to below −90 dBFS.
+
+The Feather M4 + GY-PCM5102 perfboard prototype remains the cheap way to validate all of this in hardware before committing to a board; expect it to be noisier than the reference build for the wiring/power reasons below, not because of any firmware difference.
+
+### USB noise, power & grounding
+
+A breadboard/perfboard prototype (Feather M4 + GY-PCM5102, USB-powered, headphones straight off the DAC) can sound hissy/whiny, especially with heavy downstream processing (e.g. OTT or any upward compression, which raises low-level noise into audibility). Measurement says this is **hardware coupling, not the synth engine**:
+
+- With the engine stopped, the Feather's idle output captured via an audio interface is essentially digital silence (≈ −69 dBFS RMS at the capture gain, peak 82/32768 — the core renders zeros when idle).
+- The residual spectrum has tonal peaks at **8 kHz and 16 kHz** (plus faint harmonics around 1.4/2.8/4.1 kHz). 8 kHz is the USB microframe rate — a fingerprint of computer USB power/ground noise reaching the DAC. Nothing in the DSP runs at 8 kHz, and the old software hiss source (12-bit output quantization) was already removed by the float I2S render path.
+- It is loudest on headphones because they hang directly off a DAC whose supply and ground are the computer's USB 5 V → Feather 3.3 V rail, at high sensitivity. An interface input on its own supply hears the same noise far less. Perfboard makes it worse: long unshielded wires, shared ground runs, no local regulation/decoupling at the DAC, and multiple ground paths (Mac → USB → Feather → DAC → headphones/interface).
+
+**Quick diagnosis (30 s each):** power the board from a USB power bank/charger with no computer attached — if the whine vanishes or changes, it is USB-borne; unplug the interface cable while listening on headphones to remove a ground-loop leg; move the mouse / send bursts of MIDI and listen for the noise modulating with bus activity.
+
+**Mitigations on the prototype:** ferrite bead + local decoupling (100 µF + 100 nF) on the DAC's 3.3 V feed; power the DAC from a clean regulator or battery rather than the Feather rail; short, single-point (star) grounding between Feather, DAC and output; a USB isolator dongle between computer and board if USB MIDI is needed; and a small headphone amp stage rather than driving phones from the line output.
+
+**For a dedicated PCB** (the fix that makes the source of power stop mattering; target idle noise below −90 dBFS):
+
+- **Clean DAC rail:** never power the DAC from the MCU regulator. Give the PCM5102 its own low-noise LDO (TPS7A20 / LP5907 / TPS7A47 class) from 5 V, plus a ferrite bead + 10 µF/100 nF filtering between the digital 3.3 V and the DAC's digital supply, decoupling within a few mm of the pins. Any switching regulator lives at the board edge and only ever feeds the analog rail through an LDO.
+- **Partitioned layout, one solid ground plane:** USB connector + ESP32 at one edge, DAC + output jack at the opposite edge. Don't split the plane; keep noise currents in their own neighbourhood by placement. Route USB D+/D− and I2S clocks (22–33 Ω series resistors at the source) short and never across the analog section, keep the PCM5102 in PLL mode (no MCLK to route), keep output traces short with the datasheet RC low-pass at the DAC pins, feed the 5 pots from the filtered side of the rail with a small RC at each ADC pin, and keep the DAC clear of the ESP32 antenna (Wi-Fi/BT bursts couple like USB noise — disable the radio in firmware if unused).
+- **Break the ground path for true silence:** filtering gets most of the way, but USB MIDI forces a ground wire to the computer. Either fit a USB isolator between connector and ESP32-S3 (ADuM3160/3165 class — S3 USB is full-speed, so these work; isolated DC/DC for power, routed slot under the barrier, no copper crossing it), or make opto-isolated DIN MIDI the performance input and treat USB as a programming port, as most commercial synths do. With a metal enclosure, tie the jack ground and USB shell to chassis at the connector rather than across the board.
 
 ## Software Requirements
 
